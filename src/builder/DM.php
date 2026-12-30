@@ -14,7 +14,9 @@ use think\db\Raw;
  */
 class DM extends Builder
 {
-    protected $selectSql = 'SELECT%DISTINCT% %FIELD% FROM %TABLE%%JOIN%%WHERE%%GROUP%%HAVING%%ORDER% %LIMIT%%COMMENT%';
+    private const IDENTIFIER = '(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$#]*)';
+
+    protected $selectSql = 'SELECT%DISTINCT% %FIELD% FROM %TABLE%%JOIN%%WHERE%%GROUP%%HAVING%%UNION%%ORDER% %LIMIT%%COMMENT%';
 
     /**
      * INSERT ALL SQL表达式.
@@ -55,25 +57,129 @@ class DM extends Builder
         foreach ((array) $tables as $key => $table) {
             if ($table instanceof Raw) {
                 $item[] = $this->parseRaw($query, $table);
-            } elseif (!is_numeric($key)) {
-                $alias = $this->parseKey($query, $table);
-                $table = $this->parseKey($query, $key);
-                $table = $query->fitTable($table);
-                $item[] = $table . ' ' . $alias;
-            } elseif (isset($options['alias'][$table])) {
-                $alias = $this->parseKey($query, $options['alias'][$table]);
-                $table = $this->parseKey($query, $table);
-                $table = $query->fitTable($table);
-                $item[] = $table . ' ' . $alias;
-            } else {
-                $item[] = $query->fitTable($this->parseKey($query, $table));
+                continue;
             }
+
+            // 在转换物理表名之前，用 ThinkORM 原始的键查找别名。
+            $name = is_numeric($key) ? $table : $key;
+            $alias = is_numeric($key) ? ($options['alias'][$name] ?? null) : $table;
+            if (is_numeric($key) && preg_match('/^(\S+)\s+(?:AS\s+)?(' . self::IDENTIFIER . ')$/iD', $name, $match)) {
+                [, $name, $alias] = $match;
+            }
+            $sql = $this->identifier($query, $query->fitTable($name));
+            if ($alias !== null) {
+                $sql .= ' ' . $this->identifier($query, $alias);
+            }
+            $item[] = $sql;
         }
 
         return implode(',', $item);
     }
 
 
+
+    /** 只处理完整标识符路径。显式双引号、通配符和 SQL 表达式保留原意。 */
+    private function identifier(Query $query, string $key, bool $strict = false, bool $field = false): string
+    {
+        $part = self::IDENTIFIER;
+        if (!preg_match('/^(?:' . $part . '\.)*(?:' . $part . '|\*)$/D', $key)) {
+            if ($strict && !ctype_digit($key)) {
+                throw new Exception('not support data:' . $key);
+            }
+            return $key;
+        }
+
+        preg_match_all('/' . $part . '|\*/', $key, $matches);
+        $parts = $matches[0];
+        if ($field && count($parts) === 2) {
+            $table = $parts[0];
+            if ($table === '__TABLE__') {
+                $table = $query->getTable();
+                $table = is_array($table) ? current($table) : $table;
+            }
+            $qualifier = $query->getOptions('alias')[$table] ?? $table;
+            if ($qualifier !== $parts[0]) {
+                return $this->identifier($query, $qualifier . '.' . $parts[1], true);
+            }
+        }
+
+        $case = $query->getConfig('identifier_case');
+        foreach ($parts as $i => $value) {
+            if ($value === '*' || $value[0] === '"') {
+                continue;
+            }
+            $value = match ($case) {
+                'upper' => strtoupper($value),
+                'lower' => strtolower($value),
+                default => $value,
+            };
+            $parts[$i] = '"' . $value . '"';
+        }
+        return implode('.', $parts);
+    }
+
+    /** 字段别名属于返回接口，不按物理列名转换。 */
+    private function fieldAlias(int | string $key, string $field): array
+    {
+        if (!is_numeric($key)) {
+            return [$key, $field];
+        }
+        if (preg_match('/^([\w.]+)\s+AS\s+(\w+)$/iD', $field, $match)) {
+            return [$match[1], $match[2]];
+        }
+        return [$field, null];
+    }
+
+    protected function parseField(Query $query, array $fields): string
+    {
+        if (!$query->getConfig('identifier_case') || !$fields) {
+            return parent::parseField($query, $fields);
+        }
+        $sql = [];
+        foreach ($fields as $key => $field) {
+            if ($field instanceof Raw) {
+                $sql[] = $this->parseRaw($query, $field);
+                continue;
+            }
+            [$field, $alias] = $this->fieldAlias($key, (string) $field);
+            $column = $this->parseKey($query, $field);
+            if ($alias !== null) {
+                if (!preg_match('/^' . self::IDENTIFIER . '$/D', $alias)) {
+                    throw new Exception('not support data:' . $alias);
+                }
+                $column .= ' AS ' . ($alias[0] === '"' ? $alias : '"' . $alias . '"');
+            }
+            $sql[] = $column;
+        }
+        return implode(',', $sql);
+    }
+
+    /** ORDER BY 允许引用 SELECT 的别名，引用时须与 AS 中的拼写完全一致。 */
+    protected function parseOrder(Query $query, array $order): string
+    {
+        if ($order && $query->getConfig('identifier_case')) {
+            $aliases = [];
+            foreach ((array) $query->getOptions('field') as $key => $field) {
+                if (is_string($field)) {
+                    [, $alias] = $this->fieldAlias($key, $field);
+                    if ($alias !== null && preg_match('/^\w+$/D', $alias)) {
+                        $aliases[$alias] = true;
+                    }
+                }
+            }
+            foreach ($order as $key => $value) {
+                if (!is_string($value)) {
+                    continue;
+                }
+                [$name, $sort] = is_numeric($key) ? explode(' ', $value . ' ', 2) : [$key, $value];
+                if (isset($aliases[$name])) {
+                    $sort = strtoupper(trim($sort));
+                    $order[$key] = new Raw('"' . $name . '"' . (in_array($sort, ['ASC', 'DESC'], true) ? ' ' . $sort : ''));
+                }
+            }
+        }
+        return parent::parseOrder($query, $order);
+    }
 
     /**
      * 字段和表名处理
@@ -95,38 +201,10 @@ class DM extends Builder
 
         $key = trim($key);
 
-        if (str_contains($key, '->') && !str_contains($key, '(')) {
-            // JSON字段支持
-            [$field, $name] = explode($key, '->');
-            $key            = $field . '."' . $name . '"';
-        } elseif (str_contains($key, '.') && !preg_match('/[,\'\"\(\)\[\s]/', $key)) {
-            [$table, $key] = explode('.', $key, 2);
-
-            $alias = $query->getOptions('alias');
-
-            if ('__TABLE__' == $table) {
-                $table = $query->getOptions('table');
-                $table = is_array($table) ? array_shift($table) : $table;
-            }
-
-            if (isset($alias[$table])) {
-                $table = $alias[$table];
-            }
+        if (preg_match('/^([\w.]+)->(\w+)$/D', $key, $match)) {
+            return $this->identifier($query, $match[1], $strict, true) . '."' . $match[2] . '"';
         }
-
-        if ($strict && !preg_match('/^[\w\.\*]+$/', $key)) {
-            throw new Exception('not support data:' . $key);
-        }
-
-        if ('*' != $key && !preg_match('/[,\'\"\*\(\)\[.\s]/', $key)) {
-            $key = '"' . $key . '"';
-        }
-
-        if (isset($table)) {
-            $key = '"' . $table . '".' . $key;
-        }
-
-        return $key;
+        return $this->identifier($query, $key, $strict, true);
     }
 
     /**

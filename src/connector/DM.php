@@ -34,6 +34,34 @@ class DM extends PDOConnection
         return $dsn;
     }
 
+    /** 字典查询使用对象原名，显式双引号中的大小写及转义引号应保留。 */
+    private function dictionaryName(string $name): string
+    {
+        $name = trim($name);
+        if (str_starts_with($name, '"') && str_ends_with($name, '"')) {
+            return str_replace('""', '"', substr($name, 1, -1));
+        }
+
+        return match ($this->config['identifier_case'] ?? 'upper') {
+            'lower' => strtolower($name),
+            'preserve' => $name,
+            default => strtoupper($name),
+        };
+    }
+
+    /** 未指定 schema 时沿用 database，显式空串使用当前会话的模式。 */
+    private function ownerExpression(string $schema, array &$bind): string
+    {
+        if ($schema === '') {
+            $schema = $this->config['schema'] ?? $this->config['database'] ?? '';
+        }
+        if ($schema === '') {
+            return "SYS_CONTEXT('USERENV','CURRENT_SCHEMA')";
+        }
+        $bind[] = $this->dictionaryName($schema);
+        return '?';
+    }
+
     /**
      * 取得数据表的字段信息
      * @access public
@@ -42,14 +70,15 @@ class DM extends PDOConnection
      */
     public function getFields(string $tableName): array
     {
-        list($tableName) = explode(' ', $tableName);
-
-        $tableName = strtoupper($tableName);
-        $schema    = strtoupper($this->config['database']);
-
-        $logSql = $this->config['trigger_sql'];
-
-        $this->config['trigger_sql'] = false;
+        $part = '(?:"(?:[^"]|"")+"|[^".\s,()]+)';
+        if (!preg_match('/^(?:(' . $part . ')\s*\.\s*)?(' . $part . ')(?:\s+(?:AS\s+)?' . $part . ')?$/iD', trim($tableName), $matches)) {
+            return [];
+        }
+        $tableName = $this->dictionaryName($matches[2]);
+        $bind      = [$tableName];
+        $owner     = $this->ownerExpression($matches[1], $bind);
+        // 三处字典查询使用相同的表名、模式绑定顺序。
+        $bind      = array_merge($bind, $bind, $bind);
 
         $sql = <<<EOF
             SELECT
@@ -68,9 +97,11 @@ class DM extends PDOConnection
                 all_cons_columns col
                 WHERE
                 c.constraint_name = col.constraint_name
+                AND c.owner = col.owner
+                AND c.table_name = col.table_name
                 AND c.constraint_type = 'P'
-                AND c.table_name = '{$tableName}'
-                AND c.owner = '{$schema}'
+                AND c.table_name = ?
+                AND c.owner = {$owner}
             ) b,
             (
                 SELECT COL.NAME as column_name
@@ -82,19 +113,22 @@ class DM extends PDOConnection
                 AND TAB.TYPE$ = 'SCHOBJ'
                 AND TAB.SUBTYPE$ = 'UTAB'
                 AND COL.INFO2 & 0x01 = 1
-                AND OBJ.OWNER = '{$schema}'
-                AND TAB.NAME = '{$tableName}'
+                AND TAB.NAME = ?
+                AND OBJ.OWNER = {$owner}
             ) d
-            WHERE table_name = '{$tableName}'
-            AND owner = '{$schema}'
+            WHERE a.table_name = ?
+            AND a.owner = {$owner}
             AND a.column_name = d.column_name (+)
             AND a.column_name = b.column_name (+)
         EOF;
 
-        $pdo    = $this->getPDOStatement($sql);
-        $result = $pdo->fetchAll(PDO::FETCH_ASSOC);
-
-        $this->config['trigger_sql'] = $logSql;
+        $logSql = $this->config['trigger_sql'];
+        $this->config['trigger_sql'] = false;
+        try {
+            $result = $this->getPDOStatement($sql, $bind)->fetchAll(PDO::FETCH_ASSOC);
+        } finally {
+            $this->config['trigger_sql'] = $logSql;
+        }
 
         $info = [];
 
@@ -112,7 +146,11 @@ class DM extends PDOConnection
             }
         }
 
-        return $this->fieldCase($info);
+        $info = $this->resultKeys($this->fieldCase($info));
+        foreach ($info as $key => $field) {
+            $info[$key]['name'] = $key;
+        }
+        return $info;
     }
 
     /**
@@ -123,16 +161,87 @@ class DM extends PDOConnection
      */
     public function getTables(string $dbName = ''): array
     {
-        $sql    = sprintf("select table_name from all_tables WHERE owner='%s'", strtoupper($dbName));
-        $pdo    = $this->getPDOStatement($sql);
-        $result = $pdo->fetchAll(PDO::FETCH_ASSOC);
-        $info   = [];
+        $bind  = [];
+        $owner = $this->ownerExpression($dbName, $bind);
+        return $this->getPDOStatement("SELECT table_name FROM all_tables WHERE owner = {$owner}", $bind)
+            ->fetchAll(PDO::FETCH_COLUMN);
+    }
 
-        foreach ($result as $key => $val) {
-            $info[$key] = current($val);
+    /** 只转换顶层同一大小写的键。保留混合大小写别名，避免覆盖同名键。 */
+    private function resultKeys(array $row): array
+    {
+        $case = $this->config['result_field_case'] ?? 'preserve';
+        if ($case === 'preserve') {
+            return $row;
         }
 
-        return $info;
+        $result = [];
+        foreach ($row as $key => $value) {
+            $target = $key;
+            if (is_string($key)) {
+                if ($case === 'lower' && strtoupper($key) === $key) {
+                    $target = strtolower($key);
+                } elseif ($case === 'upper' && strtolower($key) === $key) {
+                    $target = strtoupper($key);
+                }
+            }
+            $result[array_key_exists($target, $row) ? $key : $target] = $value;
+        }
+        return $result;
+    }
+
+    protected function getResult(bool $procedure = false): array
+    {
+        $rows = parent::getResult($procedure);
+        if (!$procedure && ($this->config['result_field_case'] ?? 'preserve') !== 'preserve') {
+            foreach ($rows as $i => $row) {
+                $rows[$i] = $this->resultKeys($row);
+            }
+        }
+        return $rows;
+    }
+
+    public function getCursor(BaseQuery $query, string $sql, $model = null, $condition = null)
+    {
+        foreach (parent::getCursor($query, $sql) as $row) {
+            $row = $this->resultKeys($row);
+            yield $model ? $model->newInstance($row, $condition) : $row;
+        }
+    }
+
+    /** ThinkORM 的 column 直接 fetchAll；启用转换时先按正常查询处理结果键，再取列。 */
+    public function column(BaseQuery $query, string | array $column, string $key = ''): array
+    {
+        if (($this->config['result_field_case'] ?? 'preserve') === 'preserve') {
+            return parent::column($query, $column, $key);
+        }
+        $fields = is_array($column) ? $column : array_map('trim', explode(',', $column));
+        $all    = in_array('*', $fields, true);
+        $single = !$all && count($fields) === 1;
+        $key    = trim($key);
+        if (!$all && $key !== '' && !in_array($key, $fields, true)) {
+            $fields[] = $key;
+        }
+
+        $previous = $query->getOptions('field');
+        $query->setOption('field', $fields);
+        try {
+            $rows = $this->pdoQuery($query, fn ($q) => $this->builder->select($q));
+        } finally {
+            if ($previous === null) {
+                $query->removeOption('field');
+            } else {
+                $query->setOption('field', $previous);
+            }
+        }
+        if (!$rows || (!$single && $key === '')) {
+            return $rows;
+        }
+        $key = trim(substr(strrchr('.' . $key, '.'), 1), '"');
+        if ($key !== '' && !array_key_exists($key, $rows[0])) {
+            $key = array_key_first($this->resultKeys([$key => null]));
+        }
+        return array_column($rows, $single ? array_key_first($rows[0]) : null, $key === '' ? null : $key);
     }
 
     /**
