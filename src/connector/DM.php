@@ -142,7 +142,7 @@ class DM extends PDOConnection
      * @param string    $sequence 自增序列名
      * @return mixed
      */
-    public function getLastInsID(BaseQuery $query, string $sequence = null)
+    public function getLastInsID(BaseQuery $query, ?string $sequence = null)
     {
         $pdo      = $this->linkID->query("SELECT SCOPE_IDENTITY()");
         $insertId = $pdo->fetchColumn();
